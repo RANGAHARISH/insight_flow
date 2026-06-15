@@ -5,7 +5,7 @@ aiosqlite==0.22.1
 pydantic==2.12.5
 python-multipart==0.0.22
 python-dotenv==1.2.1
-groq==1.4.0
+google-genai==2.8.0
 httpx==0.28.1
 PyPDF2==3.0.1
 beautifulsoup4==4.12.3

@@ -75,7 +75,7 @@ class ChatService:
                 IntelligenceSignal.is_active == True,
             )
             .order_by(IntelligenceSignal.detected_at.desc())
-            .limit(30)
+            .limit(60)
             .all()
         )
 

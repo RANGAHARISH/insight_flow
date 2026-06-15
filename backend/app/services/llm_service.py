@@ -1,30 +1,72 @@
-"""LLM service for interacting with Groq API — enhanced for competitor intelligence."""
+"""LLM service for interacting with Gemini API — enhanced for competitor intelligence."""
 
 import json
 import re
+import time
+import random
 from typing import Optional, Any
-from groq import Groq
+from google import genai
 from app.config import settings
 
 
 class LLMService:
-    """Service for LLM interactions via Groq."""
+    """Service for LLM interactions via Google Gemini."""
 
     def __init__(self):
-        self.client = Groq(api_key=settings.GROQ_API_KEY)
+        self.client = genai.Client(api_key=settings.GEMINI_API_KEY)
         self.model = settings.LLM_MODEL
+        self.max_retries = 5
+
+    def _call_with_retry(self, prompt: str, temperature: float = 0.1, max_tokens: int = 2000) -> str:
+        """Call Gemini API with exponential backoff on rate limit / quota / overload errors."""
+        last_error = None
+        for attempt in range(self.max_retries):
+            try:
+                response = self.client.models.generate_content(
+                    model=self.model,
+                    contents=prompt,
+                    config={
+                        "temperature": temperature,
+                        "max_output_tokens": max_tokens,
+                    },
+                )
+                raw = response.text
+                if not raw or not raw.strip():
+                    raise ValueError("Empty response from Gemini")
+                return raw
+            except Exception as e:
+                error_str = str(e)
+                # Retry on quota / rate-limit (429) / overload (503) errors
+                if any(code in error_str for code in ["429", "503", "RESOURCE_EXHAUSTED", "UNAVAILABLE", "high demand"]):
+                    last_error = e
+                    if attempt < self.max_retries - 1:
+                        wait = (2 ** attempt) + random.uniform(0, 1)
+                        print(f"Gemini retry {attempt+1}/{self.max_retries} after {wait:.1f}s: {error_str[:80]}...")
+                        time.sleep(wait)
+                        continue
+                else:
+                    raise
+        raise last_error
 
     def _extract_json(self, text: str) -> Any:
-        """Extract JSON from LLM response, handling markdown code blocks."""
+        """Extract JSON from LLM response, handling markdown code blocks and edge cases."""
+        if not text or not text.strip():
+            raise ValueError("Empty response from LLM")
+
+        # Remove markdown code fences (```json ... ```)
         json_match = re.search(r"```(?:json)?\s*\n?(.*?)\n?```", text, re.DOTALL)
         if json_match:
             text = json_match.group(1).strip()
 
+        text = text.strip()
+
+        # Try direct parse
         try:
             return json.loads(text)
         except json.JSONDecodeError:
             pass
 
+        # Try finding array
         array_match = re.search(r"\[.*\]", text, re.DOTALL)
         if array_match:
             try:
@@ -32,6 +74,7 @@ class LLMService:
             except json.JSONDecodeError:
                 pass
 
+        # Try finding object
         brace_match = re.search(r"\{.*\}", text, re.DOTALL)
         if brace_match:
             try:
@@ -39,11 +82,26 @@ class LLMService:
             except json.JSONDecodeError:
                 pass
 
-        cleaned = re.sub(r",\s*([}\]])", r"\1", text)
+        # Try cleaning trailing commas before ] or }
+        cleaned = re.sub(r",\s*([\]}])$", r"\1", text, flags=re.MULTILINE)
         try:
             return json.loads(cleaned)
         except json.JSONDecodeError:
-            raise ValueError(f"Could not parse JSON from response: {text[:200]}")
+            pass
+
+        # Try stripping non-JSON prefix/suffix (Gemini sometimes adds text before/after JSON)
+        for start_char in ['[', '{']:
+            for end_char in [']', '}']:
+                if start_char in text and end_char in text:
+                    try:
+                        idx_start = text.index(start_char)
+                        idx_end = text.rindex(end_char) + 1
+                        candidate = text[idx_start:idx_end]
+                        return json.loads(candidate)
+                    except (json.JSONDecodeError, ValueError):
+                        continue
+
+        raise ValueError(f"Could not parse JSON from response: {text[:300]}")
 
     # ------------------------------------------------------------------
     # Original methods (kept for backward compatibility)
@@ -66,13 +124,7 @@ Text:
 
 Respond with ONLY a valid JSON array."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=2000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.1, max_tokens=2000)
             result = self._extract_json(raw)
             if isinstance(result, list):
                 return result
@@ -102,13 +154,7 @@ IMPORTANT: evidence must be a plain string, not an object.
 
 Return ONLY a valid JSON object."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=1000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.1, max_tokens=1000)
             result = self._extract_json(raw)
             if isinstance(result.get("evidence"), dict):
                 result["evidence"] = str(result["evidence"])
@@ -146,13 +192,7 @@ If they do NOT contradict, respond with: {{"contradiction": false}}
 
 Return ONLY valid JSON, no other text."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=500,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.1, max_tokens=500)
             result = self._extract_json(raw)
             if result.get("contradiction") is False:
                 return None
@@ -194,13 +234,7 @@ Respond in this JSON format:
 IMPORTANT: evidence_used must be an array of strings containing the actual evidence text.
 Return ONLY valid JSON."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.3,
-                max_tokens=1500,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.3, max_tokens=1500)
             result = self._extract_json(raw)
             return result
         except Exception as e:
@@ -238,13 +272,7 @@ Source URL: {source_url}
 Return a JSON array of signals. If no intelligence found, return empty array [].
 Return ONLY valid JSON."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.1,
-                max_tokens=2000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.1, max_tokens=2000)
             result = self._extract_json(raw)
             if isinstance(result, list):
                 return result
@@ -310,13 +338,7 @@ Generate a report with the following structure as JSON:
 Use the actual intelligence signals to fill the report. Be specific and evidence-based.
 Return ONLY valid JSON."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=3000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.2, max_tokens=3000)
             result = self._extract_json(raw)
             return result
         except Exception as e:
@@ -337,7 +359,7 @@ Return ONLY valid JSON."""
             f"[{i+1}] {s.get('title', '')}\n"
             f"    {s.get('summary', '')}\n"
             f"    Source: {s.get('source_url', 'N/A')} | Confidence: {s.get('confidence', 0.5)}"
-            for i, s in enumerate(context_signals[:20])
+            for i, s in enumerate(context_signals[:40])
         ])
 
         history_str = "\n".join([
@@ -373,13 +395,7 @@ Respond with a JSON object:
 
 Return ONLY valid JSON."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=2000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.2, max_tokens=2000)
             result = self._extract_json(raw)
             return result
         except Exception as e:
@@ -432,13 +448,7 @@ Generate a comparison report as JSON:
 
 Return ONLY valid JSON."""
         try:
-            response = self.client.chat.completions.create(
-                model=self.model,
-                messages=[{"role": "user", "content": prompt}],
-                temperature=0.2,
-                max_tokens=3000,
-            )
-            raw = response.choices[0].message.content.strip()
+            raw = self._call_with_retry(prompt, temperature=0.2, max_tokens=3000)
             result = self._extract_json(raw)
             return result
         except Exception as e:

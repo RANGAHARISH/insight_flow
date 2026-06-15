@@ -4,12 +4,13 @@ Discovers trusted sources for a competitor, validates credibility, and assigns t
 """
 
 import re
+import concurrent.futures
 from typing import Optional
 from sqlalchemy.orm import Session
 from datetime import datetime, timezone
-from app.models import Competitor, Source
+from app.models import Competitor, Source, TimelineEvent
 from app.services.llm_service import LLMService
-from app.utils.parsers import fetch_and_parse_url
+from app.utils.parsers import fetch_and_parse_url, fetch_and_parse_url_sync
 
 
 def utcnow():
@@ -199,10 +200,15 @@ Example:
         return validated
 
     def recheck_competitor(self, competitor_id: str) -> dict:
-        """Recheck all sources for a competitor and detect changes."""
+        """Recheck all sources for new intelligence.
+
+        Fetches fresh content from each active source, extracts signals,
+        and adds only genuinely new signals to the database without
+        removing any existing intelligence.
+        """
         from app.services.intelligence_service import IntelligenceService
         from app.services.report_service import ReportService
-        from app.models import UpdateLog, Source
+        from app.models import UpdateLog, Source, IntelligenceSignal
 
         competitor = self.db.query(Competitor).filter(Competitor.id == competitor_id).first()
         if not competitor:
@@ -217,59 +223,156 @@ Example:
         self.db.flush()
 
         try:
-            # Get existing intelligence signals for diff
-            from app.models import IntelligenceSignal
-            old_signals = {
-                s.id: s for s in self.db.query(IntelligenceSignal)
-                .filter(IntelligenceSignal.competitor_id == competitor_id, IntelligenceSignal.is_active == True)
-                .all()
-            }
-
-            # Run intelligence extraction on all active sources
             intel_service = IntelligenceService(self.db)
             active_sources = self.db.query(Source).filter(
                 Source.competitor_id == competitor_id, Source.is_active == True
             ).all()
 
+            # Collect all existing active signals for deduplication
+            existing_signals = self.db.query(IntelligenceSignal).filter(
+                IntelligenceSignal.competitor_id == competitor_id,
+                IntelligenceSignal.is_active == True,
+            ).all()
+            existing_titles = {s.title.strip().lower() for s in existing_signals}
+            existing_summaries = {s.summary.strip().lower()[:200] for s in existing_signals}
+
+            def is_duplicate(title: str, summary: str) -> bool:
+                """Check if a signal with similar title+summary already exists."""
+                return (
+                    title.strip().lower() in existing_titles
+                    or summary.strip().lower()[:200] in existing_summaries
+                )
+
             new_signals = []
-            for source in active_sources:
-                signals = intel_service.extract_from_source(source)
-                new_signals.extend(signals)
+            sources_checked = 0
+            sources_failed = 0
 
-            # Detect changes (diff)
-            new_signal_map = {s.id: s for s in new_signals}
-            added = [s for s_id, s in new_signal_map.items() if s_id not in old_signals]
-            removed = [s for s_id, s in old_signals.items() if s_id not in new_signal_map]
-            changed = []
-            for s_id, old_s in old_signals.items():
-                if s_id in new_signal_map:
-                    new_s = new_signal_map[s_id]
-                    if old_s.summary != new_s.summary or old_s.confidence != new_s.confidence:
-                        changed.append(new_s)
+            def process_source(source: Source):
+                """Fetch and extract intelligence from a single source.
+                Returns (checked, failed, signals, timeline_events).
+                """
+                try:
+                    # Fetch with timeout
+                    import httpx
+                    headers = {
+                        "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
+                                      "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
+                    }
+                    resp = httpx.get(source.url, headers=headers, timeout=10.0, follow_redirects=True)
+                    resp.raise_for_status()
 
-            # Generate report if there are changes
-            if added or changed:
-                report_service = ReportService(self.db)
-                report_service.generate_update_report(competitor_id, added, changed, removed)
+                    from bs4 import BeautifulSoup
+                    soup = BeautifulSoup(resp.text, "lxml")
+                    for tag in soup(["script", "style", "nav", "footer", "header", "aside"]):
+                        tag.decompose()
+                    content = soup.get_text(separator="\n", strip=True)
+                    content_lines = [line.strip() for line in content.split("\n") if line.strip()]
+                    content = "\n".join(content_lines)
+                    if len(content) > 8000:
+                        content = content[:8000] + "\n\n[Content truncated...]"
+                except Exception:
+                    return (0, 1, [], [])
 
-            # Mark old signals as inactive if removed
-            for s in removed:
-                s.is_active = False
+                # LLM extraction
+                try:
+                    signals_data = self.llm.extract_intelligence_competitor(
+                        company_name=competitor.name,
+                        content=content,
+                        source_url=source.url,
+                    )
+                except Exception:
+                    return (0, 1, [], [])
 
-            # Update last_checked for sources
+                new_sigs = []
+                new_events = []
+                for signal_data in signals_data:
+                    title = signal_data.get("title", "Intelligence Signal")
+                    summary = signal_data.get("summary", "")
+
+                    if is_duplicate(title, summary):
+                        continue
+
+                    sig = IntelligenceSignal(
+                        competitor_id=competitor_id,
+                        source_id=source.id,
+                        signal_type=signal_data.get("signal_type", "general"),
+                        title=title,
+                        summary=summary,
+                        detail=signal_data.get("detail", None),
+                        confidence=signal_data.get("confidence", 0.5),
+                        evidence_text=signal_data.get("evidence", content[:1000]),
+                        source_url=source.url,
+                        tags=signal_data.get("tags", []),
+                        detected_at=utcnow(),
+                    )
+                    new_sigs.append(sig)
+
+                    existing_titles.add(title.strip().lower())
+                    existing_summaries.add(summary.strip().lower()[:200])
+
+                    if signal_data.get("is_timeline_event", False):
+                        evt = TimelineEvent(
+                            competitor_id=competitor_id,
+                            event_type=signal_data.get("signal_type", "general"),
+                            title=title,
+                            description=summary,
+                            event_date=utcnow(),
+                            source_url=source.url,
+                            confidence=signal_data.get("confidence", 0.5),
+                        )
+                        new_events.append(evt)
+
+                return (1, 0, new_sigs, new_events)
+
+            # Process all sources in parallel using a thread pool
+            with concurrent.futures.ThreadPoolExecutor(max_workers=5) as executor:
+                futures = {executor.submit(process_source, s): s for s in active_sources}
+                for future in concurrent.futures.as_completed(futures):
+                    checked, failed, sigs, events = future.result()
+                    sources_checked += checked
+                    sources_failed += failed
+                    for sig in sigs:
+                        self.db.add(sig)
+                        new_signals.append(sig)
+                    for evt in events:
+                        self.db.add(evt)
+
+            # Mark all active sources as checked
             for source in active_sources:
                 source.last_checked = utcnow()
+            self.db.flush()
 
-            # Update update_log
+            # Generate an update report if new signals were found
+            if new_signals:
+                report_service = ReportService(self.db)
+                report_service.generate_update_report(
+                    competitor_id, new_signals, [], []
+                )
+
+            # Total active signals (old + new)
+            total_active = self.db.query(IntelligenceSignal).filter(
+                IntelligenceSignal.competitor_id == competitor_id,
+                IntelligenceSignal.is_active == True,
+            ).count()
+
+            # Update the log
             update_log.status = "completed"
-            update_log.new_signals = len(added)
-            update_log.changed_signals = len(changed)
-            update_log.removed_signals = len(removed)
+            update_log.new_signals = len(new_signals)
+            update_log.changed_signals = 0
+            update_log.removed_signals = 0
             update_log.completed_at = utcnow()
+            update_log.summary = (
+                "Checked " + str(sources_checked) + " sources "
+                "(" + str(sources_failed) + " failed). "
+                "Found " + str(len(new_signals)) + " new intelligence signals."
+            )
             update_log.diff_data = {
-                "added": [{"title": s.title, "summary": s.summary} for s in added],
-                "changed": [{"title": s.title, "summary": s.summary} for s in changed],
-                "removed": [{"title": s.title, "summary": s.summary} for s in removed],
+                "added": [
+                    {"title": s.title, "summary": s.summary}
+                    for s in new_signals
+                ],
+                "sources_checked": sources_checked,
+                "sources_failed": sources_failed,
             }
 
             competitor.last_updated = utcnow()
@@ -277,13 +380,16 @@ Example:
 
             return {
                 "status": "completed",
-                "new_signals": len(added),
-                "changed_signals": len(changed),
-                "removed_signals": len(removed),
-                "total_signals": len(new_signal_map),
+                "new_signals": len(new_signals),
+                "changed_signals": 0,
+                "removed_signals": 0,
+                "total_signals": total_active,
+                "sources_checked": sources_checked,
+                "sources_failed": sources_failed,
             }
 
         except Exception as e:
             update_log.status = "failed"
+            update_log.summary = str(e)
             self.db.commit()
             raise e

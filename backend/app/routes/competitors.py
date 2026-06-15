@@ -415,7 +415,7 @@ def recheck_updates(competitor_id: str, db: Session = Depends(get_db)):
             status=result["status"],
             new_signals=result["new_signals"],
             changed_signals=result["changed_signals"],
-            removed_signals=result["removed_signals"],
+            removed_signals=0,  # Never remove signals
             total_signals=result["total_signals"],
         )
     except Exception as e:

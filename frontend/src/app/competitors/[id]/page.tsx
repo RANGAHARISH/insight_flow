@@ -32,8 +32,6 @@ type Tab = 'overview' | 'signals' | 'sources' | 'timeline' | 'reports' | 'chat';
 export default function CompetitorWorkspace() {
   const { id } = useParams<{ id: string }>();
   const router = useRouter();
-  const chatEndRef = useRef<HTMLDivElement>(null);
-
   const [competitor, setCompetitor] = useState<Competitor | null>(null);
   const [dashboard, setDashboard] = useState<DashboardData | null>(null);
   const [sources, setSources] = useState<Source[]>([]);
@@ -45,13 +43,12 @@ export default function CompetitorWorkspace() {
   const [activeTab, setActiveTab] = useState<Tab>('overview');
   const [signalFilter, setSignalFilter] = useState<string>('');
 
-  // Chat state
-  const [chatSessions, setChatSessions] = useState<ChatSession[]>([]);
+  // Simple Q&A state
   const [activeSession, setActiveSession] = useState<string | null>(null);
-  const [chatMessages, setChatMessages] = useState<ChatMessage[]>([]);
   const [chatInput, setChatInput] = useState('');
   const [chatLoading, setChatLoading] = useState(false);
-  const [showChatSessions, setShowChatSessions] = useState(false);
+  const [currentQuestion, setCurrentQuestion] = useState<string | null>(null);
+  const [currentAnswer, setCurrentAnswer] = useState<string | null>(null);
 
   // Recheck state
   const [recheckLoading, setRecheckLoading] = useState(false);
@@ -65,16 +62,11 @@ export default function CompetitorWorkspace() {
   }, [id]);
 
   useEffect(() => {
-    if (activeTab === 'chat') loadChatSessions();
     if (activeTab === 'signals') loadSignals();
     if (activeTab === 'timeline') loadTimeline();
     if (activeTab === 'reports') loadReports();
     if (activeTab === 'sources') loadSources();
   }, [activeTab]);
-
-  useEffect(() => {
-    chatEndRef.current?.scrollIntoView({ behavior: 'smooth' });
-  }, [chatMessages]);
 
   async function loadAll() {
     setLoading(true);
@@ -109,72 +101,6 @@ export default function CompetitorWorkspace() {
 
   async function loadReports() {
     try { setReports(await getReports(id)); } catch (e: any) { setError(e.message); }
-  }
-
-  async function loadChatSessions() {
-    try {
-      const sessions = await getChatSessions(id);
-      setChatSessions(sessions);
-      if (sessions.length > 0 && !activeSession) {
-        setActiveSession(sessions[0].id);
-        const msgs = await getChatMessages(sessions[0].id);
-        setChatMessages(msgs);
-      }
-    } catch (e: any) { setError(e.message); }
-  }
-
-  async function handleNewChat() {
-    try {
-      const session = await createChatSession(id);
-      setChatSessions(prev => [session, ...prev]);
-      setActiveSession(session.id);
-      setChatMessages([]);
-      setShowChatSessions(false);
-    } catch (e: any) { setError(e.message); }
-  }
-
-  async function handleSelectSession(sessionId: string) {
-    setActiveSession(sessionId);
-    setShowChatSessions(false);
-    try {
-      const msgs = await getChatMessages(sessionId);
-      setChatMessages(msgs);
-    } catch (e: any) { setError(e.message); }
-  }
-
-  async function handleSendMessage() {
-    if (!chatInput.trim() || !activeSession) return;
-    setChatLoading(true);
-    // Optimistically add user message
-    const tempUserMsg: ChatMessage = {
-      id: 'temp',
-      role: 'user',
-      content: chatInput,
-      citations: null,
-      confidence: null,
-      timestamp: new Date().toISOString(),
-    };
-    setChatMessages(prev => [...prev, tempUserMsg]);
-    const input = chatInput;
-    setChatInput('');
-
-    try {
-      const result = await sendChatMessage(activeSession, input);
-      const assistantMsg: ChatMessage = {
-        id: result.message_id,
-        role: 'assistant',
-        content: result.answer,
-        citations: result.citations,
-        confidence: result.confidence,
-        timestamp: new Date().toISOString(),
-      };
-      setChatMessages(prev => [...prev.filter(m => m.id !== 'temp'), assistantMsg]);
-    } catch (e: any) {
-      setChatMessages(prev => prev.filter(m => m.id !== 'temp'));
-      setError(e.message);
-    } finally {
-      setChatLoading(false);
-    }
   }
 
   async function handleRecheck() {
@@ -657,158 +583,160 @@ export default function CompetitorWorkspace() {
           </div>
         )}
 
-        {/* ==================== CHAT ==================== */}
+        {/* ==================== SIMPLE Q&A ==================== */}
         {activeTab === 'chat' && (
-          <div className="flex gap-4 h-[calc(100vh-240px)]">
-            {/* Session list sidebar */}
-            <div className="w-64 flex-shrink-0 hidden sm:block">
-              <div className="bg-white rounded-xl border border-gray-200 h-full flex flex-col">
-                <div className="p-3 border-b border-gray-100">
-                  <button
-                    onClick={handleNewChat}
-                    className="w-full px-3 py-2 bg-indigo-600 text-white text-sm rounded-lg hover:bg-indigo-700 transition-colors font-medium"
-                  >
-                    + New Chat
-                  </button>
-                </div>
-                <div className="flex-1 overflow-y-auto p-2 space-y-1">
-                  {chatSessions.map(s => (
-                    <button
-                      key={s.id}
-                      onClick={() => handleSelectSession(s.id)}
-                      className={`w-full text-left px-3 py-2 rounded-lg text-sm transition-colors ${
-                        activeSession === s.id
-                          ? 'bg-indigo-50 text-indigo-700'
-                          : 'text-gray-700 hover:bg-gray-50'
-                      }`}
-                    >
-                      <p className="truncate font-medium">{s.title}</p>
-                      <p className="text-xs text-gray-400">{s.message_count} messages</p>
-                    </button>
-                  ))}
-                  {chatSessions.length === 0 && (
-                    <p className="text-xs text-gray-400 p-3 text-center">No conversations yet</p>
-                  )}
-                </div>
+          <div className="flex flex-col bg-white rounded-xl border border-gray-200 h-[calc(100vh-240px)]">
+            {/* Header */}
+            <div className="p-4 border-b border-gray-100 flex items-center gap-2">
+              <span className="text-lg">💬</span>
+              <div>
+                <h3 className="font-semibold text-gray-900 text-sm">Ask about {competitor?.name}</h3>
+                <p className="text-xs text-gray-400">Get a direct answer — no conversation history</p>
               </div>
+              <button
+                onClick={async () => {
+                  try {
+                    const session = await createChatSession(id);
+                    setActiveSession(session.id);
+                    setCurrentAnswer(null);
+                    setChatInput('');
+                  } catch (e: any) {
+                    setError(e.message);
+                  }
+                }}
+                className="ml-auto text-xs text-indigo-600 hover:text-indigo-700 font-medium"
+              >
+                Clear
+              </button>
             </div>
 
-            {/* Chat area */}
-            <div className="flex-1 flex flex-col bg-white rounded-xl border border-gray-200">
-              {!activeSession ? (
-                <div className="flex-1 flex items-center justify-center text-gray-500">
-                  <div className="text-center">
-                    <div className="text-4xl mb-3">💬</div>
-                    <p className="mb-4">Start a conversation about {competitor.name}</p>
-                    <button
-                      onClick={handleNewChat}
-                      className="px-4 py-2 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 text-sm font-medium"
-                    >
-                      Start Chat
-                    </button>
+            {/* Q&A display area */}
+            <div className="flex-1 overflow-y-auto p-4 space-y-4">
+              {currentQuestion && (
+                <div className="flex justify-end">
+                  <div className="max-w-[80%] bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3">
+                    <p className="text-sm whitespace-pre-wrap">{currentQuestion}</p>
                   </div>
                 </div>
-              ) : (
-                <>
-                  {/* Mobile session picker */}
-                  <div className="sm:hidden p-3 border-b border-gray-100 flex items-center justify-between">
-                    <span className="text-sm font-medium text-gray-700">Chat</span>
-                    <div className="flex gap-2">
-                      <button onClick={() => setShowChatSessions(!showChatSessions)} className="text-xs text-gray-500 hover:text-gray-700">
-                        {showChatSessions ? 'Hide sessions' : `${chatSessions.length} sessions`}
-                      </button>
-                      <button onClick={handleNewChat} className="text-xs text-indigo-600 hover:text-indigo-700 font-medium">
-                        + New
-                      </button>
-                    </div>
-                  </div>
-                  {showChatSessions && (
-                    <div className="sm:hidden p-2 border-b border-gray-100 space-y-1 max-h-40 overflow-y-auto">
-                      {chatSessions.map(s => (
-                        <button
-                          key={s.id}
-                          onClick={() => handleSelectSession(s.id)}
-                          className={`w-full text-left px-3 py-2 rounded-lg text-sm ${
-                            activeSession === s.id ? 'bg-indigo-50 text-indigo-700' : 'text-gray-700 hover:bg-gray-50'
-                          }`}
-                        >
-                          <p className="truncate">{s.title}</p>
-                        </button>
-                      ))}
-                    </div>
-                  )}
-
-                  {/* Messages */}
-                  <div className="flex-1 overflow-y-auto p-4 space-y-4">
-                    {chatMessages.map(m => (
-                      <div key={m.id} className={`flex ${m.role === 'user' ? 'justify-end' : 'justify-start'}`}>
-                        <div className={`max-w-[80%] ${
-                          m.role === 'user'
-                            ? 'bg-indigo-600 text-white rounded-2xl rounded-br-sm px-4 py-3'
-                            : 'bg-gray-100 text-gray-800 rounded-2xl rounded-bl-sm px-4 py-3'
-                        }`}>
-                          <p className="text-sm whitespace-pre-wrap">{m.content}</p>
-                          {m.role === 'assistant' && m.confidence !== null && (
-                            <div className="flex items-center gap-2 mt-2 pt-2 border-t border-gray-200">
-                              <span className="text-xs text-gray-500">
-                                Confidence: {(m.confidence * 100).toFixed(0)}%
-                              </span>
-                            </div>
-                          )}
-                          {/* Citations */}
-                          {m.role === 'assistant' && m.citations && m.citations.length > 0 && (
-                            <div className="mt-2 pt-2 border-t border-gray-200 space-y-1.5">
-                              <p className="text-xs font-medium text-gray-500">Sources:</p>
-                              {m.citations.map((c, i) => (
-                                <div key={i} className="text-xs bg-white/50 rounded-lg p-2">
-                                  <p className="text-gray-700">{c.evidence}</p>
-                                  <p className="text-gray-400 mt-0.5 truncate">📎 {c.source}</p>
-                                </div>
-                              ))}
-                            </div>
-                          )}
-                        </div>
-                      </div>
-                    ))}
-                    {chatLoading && (
-                      <div className="flex justify-start">
-                        <div className="bg-gray-100 rounded-2xl rounded-bl-sm px-4 py-3">
-                          <div className="flex gap-1">
-                            <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
-                            <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
-                            <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
-                          </div>
-                        </div>
-                      </div>
-                    )}
-                    <div ref={chatEndRef} />
-                  </div>
-
-                  {/* Input */}
-                  <div className="border-t border-gray-200 p-3">
-                    <div className="flex gap-2">
-                      <input
-                        type="text"
-                        value={chatInput}
-                        onChange={e => setChatInput(e.target.value)}
-                        onKeyDown={e => e.key === 'Enter' && !e.shiftKey && handleSendMessage()}
-                        placeholder={`Ask about ${competitor.name}...`}
-                        className="flex-1 px-4 py-2.5 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm"
-                        disabled={chatLoading}
-                      />
-                      <button
-                        onClick={handleSendMessage}
-                        disabled={chatLoading || !chatInput.trim()}
-                        className="px-4 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors"
-                      >
-                        <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
-                          <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
-                        </svg>
-                      </button>
-                    </div>
-                  </div>
-                </>
               )}
+              {chatLoading && (
+                <div className="flex justify-start">
+                  <div className="bg-gray-100 rounded-2xl rounded-bl-sm px-4 py-3">
+                    <div className="flex gap-1">
+                      <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '0ms' }} />
+                      <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '150ms' }} />
+                      <div className="w-2 h-2 bg-gray-400 rounded-full animate-bounce" style={{ animationDelay: '300ms' }} />
+                    </div>
+                  </div>
+                </div>
+              )}
+              {currentAnswer && !chatLoading && (
+                <div className="flex justify-start">
+                  <div className="max-w-[80%] bg-gray-100 text-gray-800 rounded-2xl rounded-bl-sm px-4 py-3">
+                    <p className="text-sm whitespace-pre-wrap">{currentAnswer}</p>
+                  </div>
+                </div>
+              )}
+              {!currentQuestion && !chatLoading && (
+                <div className="flex-1 flex items-center justify-center h-full mt-16">
+                  <div className="text-center text-gray-400">
+                    <div className="text-4xl mb-3">💬</div>
+                    <p className="text-sm">Type a question below to get started</p>
+                  </div>
+                </div>
+              )}
+            </div>
+
+            {/* Input */}
+            <div className="border-t border-gray-200 p-3">
+              <div className="flex gap-2">
+                <input
+                  type="text"
+                  value={chatInput}
+                  onChange={e => setChatInput(e.target.value)}
+                  onKeyDown={e => {
+                    if (e.key === 'Enter' && !e.shiftKey) {
+                      e.preventDefault();
+                      if (!chatInput.trim() || chatLoading) return;
+                      setChatLoading(true);
+                      const question = chatInput;
+                      setCurrentQuestion(question);
+                      setCurrentAnswer(null);
+                      setChatInput('');
+
+                      // Auto-create session if needed
+                      const doAsk = async () => {
+                        let sessionId = activeSession;
+                        if (!sessionId) {
+                          try {
+                            const session = await createChatSession(id);
+                            setActiveSession(session.id);
+                            sessionId = session.id;
+                          } catch (e: any) {
+                            setError(e.message);
+                            setChatLoading(false);
+                            return;
+                          }
+                        }
+                        try {
+                          const result = await sendChatMessage(sessionId, question);
+                          setCurrentAnswer(result.answer);
+                        } catch (e: any) {
+                          setError(e.message);
+                          setCurrentAnswer('Sorry, I could not get an answer. Please try again.');
+                        } finally {
+                          setChatLoading(false);
+                        }
+                      };
+                      doAsk();
+                    }
+                  }}
+                  placeholder={`Ask about ${competitor?.name || 'competitor'}...`}
+                  className="flex-1 px-4 py-2.5 border border-gray-200 rounded-lg focus:ring-2 focus:ring-indigo-500 focus:border-indigo-500 text-sm"
+                  disabled={chatLoading}
+                />
+                <button
+                  onClick={() => {
+                    if (!chatInput.trim() || chatLoading) return;
+                    setChatLoading(true);
+                    const question = chatInput;
+                    setCurrentQuestion(question);
+                    setCurrentAnswer(null);
+                    setChatInput('');
+
+                    const doAsk = async () => {
+                      let sessionId = activeSession;
+                      if (!sessionId) {
+                        try {
+                          const session = await createChatSession(id);
+                          setActiveSession(session.id);
+                          sessionId = session.id;
+                        } catch (e: any) {
+                          setError(e.message);
+                          setChatLoading(false);
+                          return;
+                        }
+                      }
+                      try {
+                        const result = await sendChatMessage(sessionId, question);
+                        setCurrentAnswer(result.answer);
+                      } catch (e: any) {
+                        setError(e.message);
+                        setCurrentAnswer('Sorry, I could not get an answer. Please try again.');
+                      } finally {
+                        setChatLoading(false);
+                      }
+                    };
+                    doAsk();
+                  }}
+                  disabled={chatLoading || !chatInput.trim()}
+                  className="px-4 py-2.5 bg-indigo-600 text-white rounded-lg hover:bg-indigo-700 disabled:opacity-50 transition-colors"
+                >
+                  <svg className="w-5 h-5" fill="none" viewBox="0 0 24 24" stroke="currentColor">
+                    <path strokeLinecap="round" strokeLinejoin="round" strokeWidth={2} d="M12 19l9 2-9-18-9 18 9-2zm0 0v-8" />
+                  </svg>
+                </button>
+              </div>
             </div>
           </div>
         )}

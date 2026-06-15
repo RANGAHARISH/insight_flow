@@ -10,16 +10,16 @@ load_dotenv(env_path)
 
 
 class Settings:
-    GROQ_API_KEY: str = os.getenv("GROQ_API_KEY", "")
+    GEMINI_API_KEY: str = os.getenv("GEMINI_API_KEY", "")
     # Database: supports SQLite (local) and PostgreSQL (Vercel/Render/Neon)
     # For Vercel: set DATABASE_URL or it will use POSTGRES_URL from Vercel Postgres
     DATABASE_URL: str = os.getenv("DATABASE_URL") or os.getenv("POSTGRES_URL") or "sqlite:///./insightflow.db"
     SECRET_KEY: str = os.getenv("SECRET_KEY", "default-dev-key")
     DEBUG: bool = os.getenv("DEBUG", "False").lower() == "true"
 
-    # Groq model
-    LLM_MODEL: str = "llama-3.3-70b-versatile"  # Current Groq model
-    EMBEDDING_MODEL: str = "llama-3.1-8b-instant"
+    # Gemini model (gemini-2.5-flash-lite: 1500 req/day free, fast)
+    LLM_MODEL: str = "gemini-2.5-flash-lite"
+    EMBEDDING_MODEL: str = "gemini-2.5-flash-lite"
 
     # File storage
     UPLOAD_DIR: str = os.getenv("UPLOAD_DIR", str(Path(__file__).parent.parent / "uploads"))

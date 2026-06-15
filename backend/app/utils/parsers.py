@@ -72,13 +72,13 @@ async def fetch_and_parse_url(url: str) -> dict:
     }
 
 
-def fetch_and_parse_url_sync(url: str) -> dict:
+def fetch_and_parse_url_sync(url: str, timeout: float = 10.0) -> dict:
     """Fetch a URL and extract its main content (synchronous version)."""
     headers = {
         "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
                       "(KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36"
     }
-    response = httpx.get(url, headers=headers, timeout=30.0, follow_redirects=True)
+    response = httpx.get(url, headers=headers, timeout=timeout, follow_redirects=True)
     response.raise_for_status()
 
     soup = BeautifulSoup(response.text, "lxml")

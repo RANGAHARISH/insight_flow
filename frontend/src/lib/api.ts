@@ -2,9 +2,7 @@
  * InsightFlow API client — Competitor Intelligence Platform
  */
 
-const API_BASE = process.env.NODE_ENV === 'development'
-  ? 'http://localhost:8000/api'
-  : (process.env.NEXT_PUBLIC_API_URL || '/api');
+const API_BASE = process.env.NEXT_PUBLIC_API_URL || '/api';
 
 async function request<T>(endpoint: string, options?: RequestInit): Promise<T> {
   const url = `${API_BASE}${endpoint}`;
